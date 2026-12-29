@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Penguin Slide</title>
+<link href="https://fonts.googleapis.com/css2?family=Lilita+One&family=Nunito:wght@700&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #8EC5EA; }
+  canvas { display: block; }
+  body { font-family: Nunito, sans-serif; color: #17263A; }
+  .panel { position: fixed; top: 14px; padding: 6px 16px; background: #F7FBFF; border-radius: 16px;
+    box-shadow: 0 4px 0 #C9DDF0; font: 26px 'Lilita One', sans-serif; }
+  #score { left: 14px; color: #1677C8; }
+  #hearts { right: 14px; color: #E2475B; letter-spacing: 3px; }
+  .bump { animation: bump .3s; }
+  @keyframes bump { 50% { transform: scale(1.2); } }
+  .plus { position: fixed; left: 50%; top: 45%; font: 32px 'Lilita One', sans-serif; color: #1677C8;
+    text-shadow: 0 2px 0 #F7FBFF; animation: rise .7s forwards; pointer-events: none; }
+  @keyframes rise { to { transform: translateY(-70px); opacity: 0; } }
+  #help { position: fixed; bottom: 14px; width: 100%; text-align: center; }
+  [hidden] { display: none !important; }
+  #screen { position: fixed; inset: 0; overflow: auto; display: flex; flex-direction: column; align-items: center;
+    justify-content: safe center; gap: 16px; padding: 20px; box-sizing: border-box; text-align: center; font-size: 20px; }
+  #screen h1, #screen p { margin: 0; padding: 4px 18px; background: rgba(247,251,255,.88); border-radius: 16px; }
+  #buttons { display: flex; flex-direction: column; gap: 16px; align-items: stretch; }
+  button:disabled { background: #C9DDF0; box-shadow: 0 6px 0 #8FA9C4; cursor: default; transform: none; }
+  #points { left: 14px; top: 70px; }
+  #status { right: 14px; top: 70px; color: #1677C8; font-size: 20px; }
+  #status:empty { display: none; }
+  #mute { position: fixed; right: 14px; bottom: 40px; z-index: 1; font-size: 18px; padding: 8px 16px; }
+  h1 { font: 48px 'Lilita One', sans-serif; margin: 0; }
+  button { font: 26px 'Lilita One', sans-serif; color: #17263A; background: #FFA233; border: 0;
+    border-radius: 18px; padding: 12px 34px; box-shadow: 0 6px 0 #C97716; cursor: pointer; }
+  button:hover { transform: translateY(-2px); }
+  button:active { transform: translateY(4px); box-shadow: 0 2px 0 #C97716; }
+</style>
+</head>
+<body>
+<div id="score" class="panel">Fish 0</div>
+<div id="hearts" class="panel">♥♥♥</div>
+<div id="help">Steer: arrows or A / D. Jump: Space, Up or W. Press again off a ramp to spin.</div>
+<div id="points" class="panel">0 pts</div>
+<div id="status" class="panel"></div>
+<button id="mute">Sound on</button>
+<div id="screen">
+  <h1 id="title"></h1>
+  <p id="result"></p>
+  <div id="buttons"></div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const COLORS = { snow: 0xF7FBFF, shade: 0xC9DDF0, sky: 0x8EC5EA, pine: 0x1F4A45, trunk: 0x4A3A33, rock: 0x6F8FB0 };
+const LENGTH = 600;
+
+// Scene, camera, renderer
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(COLORS.sky);
+scene.fog = new THREE.Fog(COLORS.sky, 90, 950);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 2000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// Low morning sun
+const hemi = new THREE.HemisphereLight(0xffffff, 0x8FB2D6, 0.7);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xFFEBCB, 0.6);
+sun.position.set(-50, 45, 0);
+sun.target.position.set(0, -10, -50);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -90, right: 90, top: 90, bottom: -90, far: 250 });
+sun.shadow.bias = -0.001;
+scene.add(sun, sun.target);
+
+// Track shape: s = distance downhill, u = distance sideways from the middle
+const centerX = s => 12 * Math.sin(s * 0.035) + 5 * Math.sin(s * 0.081);
+const slopeY = s => -s * 0.18;
+function height(u, s) {
+  const a = Math.abs(u);
+  const wall = Math.pow(Math.min(Math.max(a - 4, 0), 5), 2) * 0.18;   // raised sides
+  const hills = Math.min(Math.max(a - 10, 0) / 15, 1) *
+    (2.5 * Math.sin(u * 0.13 + s * 0.04) + 1.5 * Math.sin(s * 0.11 - u * 0.07));
+  return slopeY(s) + wall + hills;
+}
+
+// Snow surface
+const columns = [-200,-130,-90,-65,-48,-36,-27,-20,-15,-12,-10,-9,-8,-7,-6,-5,-4,-2,0,2,4,5,6,7,8,9,10,12,15,20,27,36,48,65,90,130,200];
+const points = [], colors = [], faces = [];
+const snow = new THREE.Color(COLORS.snow), shade = new THREE.Color(COLORS.shade);
+let rows = 0;
+for (let s = -30; s <= LENGTH; s += 2, rows++) {
+  for (const u of columns) {
+    points.push(centerX(s) + u, height(u, s), -s);
+    const c = Math.abs(u) <= 5 ? snow.clone().lerp(shade, 0.55) : snow;
+    colors.push(c.r, c.g, c.b);
+  }
+}
+const n = columns.length;
+for (let i = 0; i < rows - 1; i++) {
+  for (let j = 0; j < n - 1; j++) {
+    const a = i * n + j, b = a + 1, c = a + n, d = c + 1;
+    faces.push(a, b, c, b, d, c);
+  }
+}
+const ground = new THREE.BufferGeometry();
+ground.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
+ground.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+ground.setIndex(faces);
+ground.computeVertexNormals();
+const track = new THREE.Mesh(ground, new THREE.MeshLambertMaterial({ vertexColors: true }));
+track.receiveShadow = true;
+scene.add(track);
+
+// Seeded random, so the world looks the same every time
+let seed = 7;
+const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+// Pine trees: each part is drawn once and copied many times
+const COUNT = 700;
+function part(geometry, color) {
+  const mesh = new THREE.InstancedMesh(geometry, new THREE.MeshLambertMaterial({ color }), COUNT);
+  mesh.castShadow = true;
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+  return mesh;
+}
+const cone = (r, h, y) => new THREE.ConeGeometry(r, h, 8).translate(0, y, 0);
+const tree = [
+  part(new THREE.CylinderGeometry(0.25, 0.35, 1.4, 6).translate(0, 0.5, 0), COLORS.trunk),
+  part(cone(1.9, 2.6, 2.2), COLORS.pine),
+  part(cone(1.5, 2.3, 3.4), COLORS.pine),
+  part(cone(1.05, 2.0, 4.6), COLORS.pine),
+  part(cone(0.5, 0.85, 5.25), COLORS.snow)
+];
+const dummy = new THREE.Object3D();
+for (let i = 0; i < COUNT; i++) {
+  const s = random() * LENGTH - 15;
+  const u = (random() < 0.5 ? -1 : 1) * (11 + Math.pow(random(), 1.6) * 60);
+  dummy.position.set(centerX(s) + u, height(u, s) - 0.3, -s);
+  dummy.scale.setScalar(0.7 + random() * 0.8);
+  dummy.updateMatrix();
+  tree.forEach(mesh => mesh.setMatrixAt(i, dummy.matrix));
+}
+
+// Far mountains with snowy peaks
+const mountainMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
+function mountain(x, z, radius, h) {
+  const g = new THREE.ConeGeometry(radius, h, 7, 6).toNonIndexed();
+  const p = g.attributes.position, tint = [];
+  const rock = new THREE.Color(COLORS.rock);
+  for (let i = 0; i < p.count; i += 3) {
+    const y = (p.getY(i) + p.getY(i + 1) + p.getY(i + 2)) / 3;
+    const c = y > h * (0.02 + random() * 0.15) ? snow : rock;
+    for (let k = 0; k < 3; k++) tint.push(c.r, c.g, c.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(tint, 3));
+  g.computeVertexNormals();   // separate triangles, so each face looks flat
+  const m = new THREE.Mesh(g, mountainMaterial);
+  m.position.set(x, slopeY(LENGTH) - 20 + h / 2, z);
+  m.rotation.y = random() * Math.PI;
+  scene.add(m);
+}
+for (let x = -700; x <= 700; x += 115) {
+  mountain(x + random() * 60, -LENGTH - 60 - random() * 160, 100 + random() * 70, 130 + random() * 110);
+}
+
+// Penguin built from simple shapes (it faces downhill, towards -z)
+const penguin = new THREE.Group();
+penguin.rotation.order = 'YXZ';
+scene.add(penguin);
+const navy = 0x17263A, white = 0xF7FBFF, orange = 0xFFA233;
+const ball = new THREE.SphereGeometry(1, 24, 18);
+function shape(geometry, color, x, y, z, sx = 1, sy = 1, sz = 1) {
+  const m = new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ color }));
+  m.position.set(x, y, z);
+  m.scale.set(sx, sy, sz);
+  m.castShadow = true;
+  penguin.add(m);
+  return m;
+}
+shape(ball, navy, 0, 0.75, 0, 0.9, 0.75, 1.35);          // body
+shape(ball, white, 0, 0.55, -0.15, 0.82, 0.6, 1.25);     // belly
+shape(ball, navy, 0, 1.35, -1.15, 0.65, 0.62, 0.62);     // head
+const beak = new THREE.ConeGeometry(0.24, 0.6, 12).rotateX(-Math.PI / 2);
+shape(beak, orange, 0, 1.25, -1.9);
+for (const side of [-1, 1]) {
+  shape(ball, white, side * 0.27, 1.45, -1.62, 0.22, 0.24, 0.14);   // eye patch
+  shape(ball, navy, side * 0.27, 1.47, -1.75, 0.09, 0.11, 0.06);    // eye
+  shape(ball, navy, side * 0.98, 0.7, 0.05, 0.45, 0.1, 0.75).rotation.z = -side * 0.35; // flipper
+  shape(ball, orange, side * 0.38, 0.3, 1.35, 0.27, 0.12, 0.45);    // foot
+}
+
+const SPEED = 22, FINISH = 520;
+
+// Fish, rocks and snowmen
+function model(parts) {
+  const group = new THREE.Group();
+  for (const [geometry, color, x, y, z, sx = 1, sy = 1, sz = 1] of parts) {
+    const m = new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ color }));
+    m.position.set(x, y, z);
+    m.scale.set(sx, sy, sz);
+    m.castShadow = true;
+    group.add(m);
+  }
+  scene.add(group);
+  return group;
+}
+const FISH = 0x1677C8, STONE = 0x56687F;
+const tail = new THREE.ConeGeometry(0.4, 0.6, 4).rotateX(-Math.PI / 2);
+const makeFish = () => model([
+  [ball, FISH, 0, 0, 0, 0.22, 0.4, 0.65], [tail, FISH, 0, 0, 0.8, 0.3, 1, 1],
+  [ball, navy, 0.19, 0.1, -0.35, 0.07, 0.07, 0.07], [ball, navy, -0.19, 0.1, -0.35, 0.07, 0.07, 0.07]
+]);
+const pebble = new THREE.DodecahedronGeometry(1);
+const makeRock = () => model([
+  [pebble, STONE, 0, 0.45, 0, 1.2, 0.8, 1], [ball, white, 0, 1.05, 0, 0.7, 0.2, 0.6]
+]);
+const makeSnowman = () => model([
+  [ball, white, 0, 0.7, 0, 0.9, 0.8, 0.9], [ball, white, 0, 1.7, 0, 0.62, 0.6, 0.62],
+  [ball, white, 0, 2.45, 0, 0.42, 0.42, 0.42], [beak, orange, 0, 2.45, 0.55, 0.7, 0.7, -0.9],
+  [ball, navy, -0.15, 2.57, 0.38, 0.07, 0.07, 0.07], [ball, navy, 0.15, 2.57, 0.38, 0.07, 0.07, 0.07],
+  [new THREE.CylinderGeometry(0.3, 0.3, 0.45, 12), navy, 0, 2.98, 0]
+]);
+function place(mesh, u, s, lift) {
+  mesh.position.set(centerX(s) + u, height(u, s) + lift, -s);
+  return { mesh, u, s };
+}
+const fishes = [], obstacles = [];
+const lane = () => Math.floor(random() * 3) * 3.5 - 3.5;
+for (let s = 45, i = 0; s < FINISH - 20; s += 22, i++) {
+  const rock = i % 2 === 0;
+  const o = place(rock ? makeRock() : makeSnowman(), lane(), s, 0);
+  o.clear = rock ? 0.9 : 1.7;        // jump higher than this to get over it
+  obstacles.push(o);
+  const u = lane();
+  for (let k = 7; k <= 13; k += 3) fishes.push(place(makeFish(), u, s + k, 1));
+}
+
+// Finish line: a checkered banner and a stripe across the snow
+const box = new THREE.BoxGeometry(1, 1, 1);
+const flag = [];
+for (let i = 0; i < 14; i++) {
+  for (let j = 0; j < 2; j++) flag.push([box, (i + j) % 2 ? navy : white, i - 6.5, 5 + j, 0, 1, 1, 0.3]);
+  if (i > 1 && i < 12) flag.push([box, i % 2 ? navy : orange, i - 6.5, 0.05, 0, 1, 0.12, 1.4]);
+}
+flag.push([box, orange, -7.2, 3.8, 0, 0.4, 6.4, 0.4], [box, orange, 7.2, 3.8, 0, 0.4, 6.4, 0.4]);
+place(model(flag), 0, FINISH, 0);
+
+// Night sky: stars and aurora curtains
+const night = new THREE.Group();
+scene.add(night);
+const dots = [];
+for (let i = 0; i < 400; i++) dots.push(random() * 1600 - 800, random() * 260, -950);
+const starGeometry = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(dots, 3));
+night.add(new THREE.Points(starGeometry, new THREE.PointsMaterial({ size: 2, sizeAttenuation: false, fog: false })));
+[[0x3CFF9E, 60, 0], [0x46C8FF, 100, 2], [0x9B6BFF, 140, 4]].forEach(([color, y, phase]) => {
+  const g = new THREE.PlaneGeometry(1600, 90, 80, 1);
+  const p = g.attributes.position, tint = [], c = new THREE.Color(color);
+  for (let i = 0; i < p.count; i++) {
+    const bottom = p.getY(i) < 0;
+    p.setY(i, p.getY(i) + y + 25 * Math.sin(p.getX(i) * 0.008 + phase));
+    const k = bottom ? 0.55 : 0;                 // bright lower edge that fades upwards
+    tint.push(c.r * k, c.g * k, c.b * k);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(tint, 3));
+  const curtain = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true,
+    blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+  curtain.position.z = -900;
+  night.add(curtain);
+});
+
+// Ice ramps, moving seals and power-ups
+const ramps = [], seals = [], powers = [];
+[4, 10, 16].forEach(row => {                       // these rows swap the obstacle for a ramp
+  const o = obstacles[row];
+  scene.remove(o.mesh);
+  o.gone = true;
+  const ramp = place(model([[box, 0x8FE3FF, 0, 0, 0, 3.4, 0.35, 5], [box, white, 0, 0.2, -2.4, 3.4, 0.15, 0.3]]), o.u, o.s, 0.45);
+  ramp.mesh.rotation.x = 0.12;
+  ramps.push(ramp);
+  [7, 10, 13].forEach((d, k) => {                  // the fish after a ramp fly in the air
+    const f = fishes[row * 3 + k], t = d / 22;
+    f.u = o.u;
+    f.lift = 1 + 17 * t - 15 * t * t;
+    f.mesh.position.set(centerX(f.s) + f.u, height(f.u, f.s) + f.lift, -f.s);
+  });
+});
+const SEAL = 0x8A8F9E;
+[7, 13, 19].forEach(row => {
+  const o = obstacles[row];
+  scene.remove(o.mesh);
+  o.mesh = model([
+    [ball, SEAL, 0, 0.55, 0, 1.2, 0.55, 0.7], [ball, SEAL, 0.9, 1.05, 0, 0.55, 0.55, 0.5],
+    [ball, white, 1.35, 0.95, 0, 0.25, 0.22, 0.35], [ball, navy, 1.55, 1.05, 0, 0.1, 0.1, 0.1],
+    [ball, navy, 1.2, 1.3, 0.35, 0.08, 0.08, 0.08], [ball, SEAL, -1.25, 0.35, 0, 0.45, 0.15, 0.7]
+  ]);
+  o.clear = 0.9;
+  seals.push(o);
+});
+const ring = new THREE.TorusGeometry(0.55, 0.2, 10, 20, Math.PI);
+const icons = {
+  magnet: () => [[ring, 0xE2475B, 0, 0, 0], [box, white, -0.55, -0.25, 0, 0.4, 0.5, 0.4], [box, white, 0.55, -0.25, 0, 0.4, 0.5, 0.4]],
+  shield: () => [[new THREE.OctahedronGeometry(0.75), 0x46E0C0, 0, 0, 0, 1, 1.2, 0.5]],
+  heart: () => [[ball, 0xE2475B, -0.28, 0.2, 0, 0.4, 0.4, 0.3], [ball, 0xE2475B, 0.28, 0.2, 0, 0.4, 0.4, 0.3],
+    [new THREE.ConeGeometry(0.62, 0.8, 16), 0xE2475B, 0, -0.33, 0, 1, -1, 0.5]]
+};
+[['magnet', 2], ['shield', 6], ['heart', 9], ['magnet', 12], ['shield', 15], ['heart', 18]].forEach(([kind, row]) => {
+  const p = place(model(icons[kind]()), lane(), obstacles[row].s + 18, 1.3);
+  p.kind = kind;
+  powers.push(p);
+});
+fishes.forEach(f => { f.lift = f.lift || 1; f.home = f.mesh.position.clone(); });
+const bubble = new THREE.Mesh(new THREE.SphereGeometry(2.2, 20, 14),
+  new THREE.MeshBasicMaterial({ color: 0x8FF5E0, transparent: true, opacity: 0.25, depthWrite: false }));
+bubble.position.y = 0.8;
+penguin.add(bubble);
+
+// Falling snow: soft round flakes that stay around the camera
+const dot = new Uint8Array(16 * 16 * 4);
+for (let i = 0; i < 256; i++) {
+  const d = Math.hypot(i % 16 - 7.5, Math.floor(i / 16) - 7.5);
+  dot.set([255, 255, 255, Math.max(0, Math.min(255, (8 - d) * 60))], i * 4);
+}
+const dotTexture = new THREE.DataTexture(dot, 16, 16);
+dotTexture.needsUpdate = true;
+const flakes = new Float32Array(900 * 3).map(() => Math.random() * 60);
+const snowGeometry = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(flakes, 3));
+const snowfall = new THREE.Points(snowGeometry,
+  new THREE.PointsMaterial({ map: dotTexture, size: 0.28, transparent: true, depthWrite: false }));
+snowfall.frustumCulled = false;
+scene.add(snowfall);
+const wrap = (v, middle) => middle - 30 + ((v - middle + 30) % 60 + 60) % 60;
+function updateSnow(dt) {
+  const c = camera.position;
+  for (let i = 0; i < flakes.length; i += 3) {
+    flakes[i] = wrap(flakes[i] + Math.sin(flakes[i + 1] + i) * dt, c.x);
+    flakes[i + 1] = wrap(flakes[i + 1] - (2 + i % 5 * 0.4) * dt, c.y);
+    flakes[i + 2] = wrap(flakes[i + 2], c.z - 22);
+  }
+  snowGeometry.attributes.position.needsUpdate = true;
+}
+
+// Sounds, made in the browser so there are no files to load
+let audio, muted = false;
+function tone(from, to, time, type = 'sine', delay = 0) {
+  if (!audio || muted) return;
+  const start = audio.currentTime + delay, osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(from, start);
+  osc.frequency.exponentialRampToValueAtTime(to, start + time);
+  gain.gain.setValueAtTime(0.12, start);
+  gain.gain.exponentialRampToValueAtTime(0.001, start + time);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(start);
+  osc.stop(start + time);
+}
+function wakeAudio() {
+  const Audio = window.AudioContext || window.webkitAudioContext;
+  if (Audio) { audio = audio || new Audio(); audio.resume(); }
+}
+
+// Worlds, saved stars, hearts, score and jumping
+const WORLDS = [
+  { name: 'Bright day', sky: 0x8EC5EA, light: 0xffffff, bounce: 0x8FB2D6, glow: 0.7, sun: 0xFFEBCB, power: 0.6 },
+  { name: 'Sunset', sky: 0xF4A78C, light: 0xFFD3C2, bounce: 0x7A6597, glow: 0.65, sun: 0xFF8A45, power: 0.75 },
+  { name: 'Aurora night', sky: 0x101D38, light: 0x8FB0E8, bounce: 0x1F4A45, glow: 0.65, sun: 0x7FE8C0, power: 0.35 }
+];
+let stars = [0, 0, 0];
+try {
+  const saved = JSON.parse(localStorage.getItem('penguinSlideStars'));
+  if (Array.isArray(saved)) stars = stars.map((_, i) => saved[i] || 0);
+} catch (e) {}
+const unlocked = i => i === 0 || stars[i - 1] > 0;
+const starText = n => '★'.repeat(n) + '☆'.repeat(3 - n);
+
+let jump = 0, jumpSpeed = 0, fishCount = 0, hearts = 3, safeTime = 0, world = 0, state = 'menu';
+let score = 0, combo = 0, comboTime = 0, magnet = 0, shield = 0, spin = 0, fromRamp = false, clock = 0;
+const $ = id => document.getElementById(id);
+function showScore() {
+  $('score').textContent = 'Fish ' + fishCount + ' / ' + fishes.length;
+  $('hearts').textContent = '♥'.repeat(hearts) + '♡'.repeat(Math.max(3 - hearts, 0));
+  $('points').textContent = score + ' pts';
+}
+function bump(el) { el.classList.remove('bump'); void el.offsetWidth; el.classList.add('bump'); }
+function popPlus(text) {
+  const el = document.createElement('div');
+  el.className = 'plus';
+  el.textContent = text;
+  el.onanimationend = () => el.remove();
+  document.body.appendChild(el);
+}
+function setWorld(i) {
+  const w = WORLDS[world = i];
+  scene.background.setHex(w.sky);
+  scene.fog.color.setHex(w.sky);
+  hemi.color.setHex(w.light);
+  hemi.groundColor.setHex(w.bounce);
+  hemi.intensity = w.glow;
+  sun.color.setHex(w.sun);
+  sun.intensity = w.power;
+  night.visible = i === 2;
+}
+function reset() {
+  distance = side = sideSpeed = jump = jumpSpeed = fishCount = safeTime = 0;
+  hearts = 3;
+  penguin.visible = true;
+  score = combo = comboTime = magnet = shield = spin = 0;
+  fromRamp = bubble.visible = false;
+  $('status').textContent = '';
+  fishes.forEach(f => { f.mesh.visible = true; f.mesh.position.copy(f.home); });
+  powers.forEach(p => p.mesh.visible = true);
+  showScore();
+}
+function showScreen(title, text, buttons) {
+  $('title').textContent = title;
+  $('result').textContent = text;
+  $('buttons').textContent = '';
+  for (const [label, action, locked] of buttons) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.disabled = !!locked;
+    b.onclick = () => { b.blur(); action(); };
+    $('buttons').appendChild(b);
+  }
+  $('screen').hidden = false;
+  $('help').hidden = state !== 'menu';
+  $('score').hidden = $('hearts').hidden = $('points').hidden = $('status').hidden = state === 'menu';
+}
+function menu() {
+  state = 'menu';
+  reset();
+  showScreen('Penguin Slide', 'Choose a world', WORLDS.map((w, i) => [
+    w.name + '  ' + (unlocked(i) ? starText(stars[i]) : '🔒'), () => start(i), !unlocked(i)
+  ]));
+}
+function start(i) {
+  setWorld(i);
+  reset();
+  state = 'playing';
+  $('screen').hidden = true;
+  $('help').hidden = $('score').hidden = $('hearts').hidden = $('points').hidden = $('status').hidden = false;
+  wakeAudio();
+}
+function gameOver() {
+  state = 'over';
+  tone(300, 70, 0.8, 'sawtooth');
+  penguin.visible = true;
+  showScreen('Game over', 'Fish collected: ' + fishCount + '. Score: ' + score,
+    [['Play again', () => start(world)], ['World menu', menu]]);
+}
+function finish() {
+  state = 'finish';
+  [523, 659, 784, 1047].forEach((f, i) => tone(f, f, 0.25, 'triangle', i * 0.12));
+  penguin.visible = true;
+  const share = fishCount / fishes.length;
+  const won = share >= 0.8 ? 3 : share >= 0.5 ? 2 : 1;
+  stars[world] = Math.max(stars[world], won);
+  try { localStorage.setItem('penguinSlideStars', JSON.stringify(stars)); } catch (e) {}
+  const buttons = [['Play again', () => start(world)], ['World menu', menu]];
+  if (world < 2) buttons.unshift(['Next world', () => start(world + 1)]);
+  showScreen('Finished! ' + starText(won), 'Fish ' + fishCount + ' of ' + fishes.length + '. Score: ' + score, buttons);
+}
+addEventListener('keydown', e => {
+  if (state !== 'playing') return;
+  if (['Space', 'ArrowUp', 'KeyW'].includes(e.code)) {
+    e.preventDefault();
+    if (e.repeat) return;
+    if (jump === 0) { jumpSpeed = 13; tone(300, 600, 0.18); }
+    else if (fromRamp && spin === 0) { spin = Math.PI * 2; tone(500, 1200, 0.4, 'triangle'); }
+  }
+});
+
+const near = (item, ds, du) => Math.abs(distance - item.s) < ds && Math.abs(side - item.u) < du;
+function collide(dt) {
+  safeTime = Math.max(safeTime - dt, 0);
+  comboTime = Math.max(comboTime - dt, 0);
+  magnet = Math.max(magnet - dt, 0);
+  shield = Math.max(shield - dt, 0);
+  penguin.visible = safeTime === 0 || Math.floor(safeTime * 10) % 2 === 0;   // blink after a hit
+  clock += dt;
+
+  seals.forEach((o, i) => {
+    o.u = 3.8 * Math.sin(clock * 1.4 + i * 2);
+    o.mesh.position.set(centerX(o.s) + o.u, height(o.u, o.s), -o.s);
+    o.mesh.rotation.y = Math.cos(clock * 1.4 + i * 2) > 0 ? 0 : Math.PI;   // face the way it moves
+  });
+
+  if (jump === 0 && ramps.some(r => near(r, 1.6, 2.2))) {
+    jumpSpeed = 17;
+    fromRamp = true;
+    tone(250, 900, 0.35, 'square');
+  }
+  if (spin > 0) {
+    spin = Math.max(spin - dt * 14, 0);
+    if (spin === 0) { score += 50; popPlus('Spin +50'); showScore(); tone(1200, 1600, 0.2); }
+  }
+
+  for (const f of fishes) {
+    f.mesh.rotation.y += dt * 3;
+    if (!f.mesh.visible) continue;
+    const p = f.mesh.position;
+    const pulled = magnet > 0 && f.s - distance < 12 && f.s - distance > -2;
+    if (pulled) p.lerp(penguin.position, Math.min(dt * 12, 1));
+    const caught = pulled ? p.distanceTo(penguin.position) < 1.6
+      : near(f, 1.5, 1.3) && Math.abs(jump + 0.8 - f.lift) < 1.7;
+    if (caught) {
+      f.mesh.visible = false;
+      fishCount++;
+      combo = comboTime > 0 ? combo + 1 : 1;
+      comboTime = 1.5;
+      const gain = 10 * Math.min(combo, 5);
+      score += gain;
+      tone(600 + 80 * Math.min(combo, 8), 1100 + 80 * Math.min(combo, 8), 0.12);
+      showScore(); bump($('score'));
+      popPlus('+' + gain + (combo > 1 ? '  combo x' + combo : ''));
+    }
+  }
+
+  for (const p of powers) {
+    p.mesh.rotation.y += dt * 2;
+    if (p.mesh.visible && near(p, 1.6, 1.6) && jump < 2) {
+      p.mesh.visible = false;
+      if (p.kind === 'magnet') magnet = 8;
+      if (p.kind === 'shield') shield = 8;
+      if (p.kind === 'heart') hearts = Math.min(hearts + 1, 5);
+      popPlus(p.kind === 'heart' ? '+1 heart' : p.kind + '!');
+      tone(400, 1400, 0.3, 'triangle');
+      showScore();
+    }
+  }
+
+  for (const o of obstacles) {
+    if (!o.gone && safeTime === 0 && near(o, 1.6, 1.7) && jump < o.clear) {
+      safeTime = 1.5;
+      combo = comboTime = 0;
+      if (shield > 0) { shield = 0; tone(900, 300, 0.25, 'triangle'); continue; }
+      hearts--;
+      tone(200, 60, 0.3, 'square');
+      showScore(); bump($('hearts'));
+      if (hearts === 0) { bubble.visible = false; return gameOver(); }
+    }
+  }
+
+  bubble.visible = shield > 0;
+  $('status').textContent = [magnet > 0 ? 'Magnet ' + Math.ceil(magnet) : '',
+    shield > 0 ? 'Shield ' + Math.ceil(shield) : ''].join(' ').trim();
+}
+
+// Steering: arrow keys or A / D
+const keys = {};
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code.startsWith('Arrow')) e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+let distance = 0, side = 0, sideSpeed = 0;
+
+function update(dt) {
+  const real = dt;
+  if (state !== 'playing') dt = 0;   // the scene stands still behind the menus
+  distance += SPEED * dt;
+  jumpSpeed -= 30 * dt;
+  jump = Math.max(jump + jumpSpeed * dt, 0);
+  if (jump === 0) {
+    jumpSpeed = spin = 0;
+    fromRamp = false;
+  }
+
+  const steer = (keys.ArrowRight || keys.KeyD ? 1 : 0) - (keys.ArrowLeft || keys.KeyA ? 1 : 0);
+  sideSpeed += (steer * 11 - sideSpeed) * Math.min(dt * 5, 1);        // smooth turning
+  const onWall = Math.sign(side) * Math.max(Math.abs(side) - 4, 0);   // walls push you back
+  side = THREE.MathUtils.clamp(side + (sideSpeed - onWall * 2) * dt, -7.5, 7.5);
+
+  const x = centerX(distance) + side;
+  const bend = centerX(distance + 1) - centerX(distance);
+  const bank = height(side + 0.5, distance) - height(side - 0.5, distance);
+  penguin.position.set(x, height(side, distance) + jump, -distance);
+  penguin.rotation.set(-Math.atan(0.18), -Math.atan(bend + sideSpeed / SPEED) + spin,
+    Math.atan(bank) - sideSpeed * 0.025);
+
+  if (state === 'playing') {
+    collide(dt);
+    if (state === 'playing' && distance >= FINISH) finish();
+  }
+  night.position.copy(camera.position);
+  updateSnow(real);
+
+  // Camera follows from behind, sunlight and shadows travel along
+  const back = distance - 11;
+  camera.position.set(centerX(back) + side * 0.7, slopeY(back) + 6.5, -back);
+  camera.lookAt(centerX(distance + 12) + side * 0.4, slopeY(distance + 12) + 1, -distance - 12);
+  sun.position.set(x - 50, slopeY(distance) + 55, -distance + 50);
+  sun.target.position.set(x, slopeY(distance), -distance - 30);
+}
+
+function resize() {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+}
+addEventListener('resize', resize);
+resize();
+
+$('mute').onclick = () => {
+  muted = !muted;
+  $('mute').textContent = muted ? 'Sound off' : 'Sound on';
+  $('mute').blur();
+};
+setWorld(0);
+menu();
+
+let last = performance.now();
+renderer.setAnimationLoop(now => {
+  update(Math.max(0, Math.min((now - last) / 1000, 0.05)));
+  last = now;
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
